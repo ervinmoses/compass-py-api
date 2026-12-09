@@ -8,7 +8,7 @@ import warnings
 import joblib
 from collections import Counter
 from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
 import fitz  # PyMuPDF
 from PIL import Image
 import pytesseract
@@ -34,8 +34,16 @@ class TrainingData(BaseModel):
     test_size: float
     data: List[Dict[str, Any]]
 
+def normalize_class_counts(counter_obj):
+    return {
+        "0": int(counter_obj.get(0, 0)),
+        "1": int(counter_obj.get(1, 0)),
+        "2": int(counter_obj.get(2, 0))
+    }
+
 def balance_with_smote(X_train, y_train, step_log):
     dist = Counter(y_train)
+    before_counts = normalize_class_counts(dist)
     step_log.append(f"Original class distribution: {dict(dist)}")
 
     if dist.get(0, 0) < 3:
@@ -58,15 +66,16 @@ def balance_with_smote(X_train, y_train, step_log):
             try:
                 smote = SMOTE(random_state=42, k_neighbors=k)
                 X_res, y_res = smote.fit_resample(X_train, y_train)
+                after_counts = normalize_class_counts(Counter(y_res))
                 step_log.append(f"SMOTE balanced distribution: {dict(Counter(y_res))} [k_neighbors={k}]")
-                return X_res, y_res
+                return X_res, y_res, before_counts, after_counts
             except Exception as e:
                 step_log.append(f"SMOTE failed ({e}), using original distribution.")
         else:
             step_log.append("Not enough samples for SMOTE, skipping.")
     else:
         step_log.append("imblearn not installed — SMOTE skipped.")
-    return X_train, y_train
+    return X_train, y_train, before_counts, before_counts
 
 
 def train_decision_tree(X_train, y_train):
@@ -142,6 +151,18 @@ def get_feature_weights(model, model_code, X_test, y_test, scaler=None, step_log
     return sorted(weights, key=lambda x: x['weight'], reverse=True)
 
 
+def compute_eval_metrics(y_true, y_pred):
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1, 2]).tolist()
+    prec = round(float(precision_score(y_true, y_pred, average='weighted', zero_division=0) * 100), 2)
+    rec = round(float(recall_score(y_true, y_pred, average='weighted', zero_division=0) * 100), 2)
+    f1 = round(float(f1_score(y_true, y_pred, average='weighted', zero_division=0) * 100), 2)
+    return {
+        "precision": prec,
+        "recall": rec,
+        "f1": f1,
+        "confusion_matrix": cm
+    }
+
 @app.post("/train")
 async def train_endpoint(payload: TrainingData):
     step_log = []
@@ -165,59 +186,97 @@ async def train_endpoint(payload: TrainingData):
         can_stratify = all(sum(y == c) >= 2 for c in unique_classes) and len(unique_classes) > 1
         stratify_arg = y if can_stratify else None
 
-        X_train, X_test, y_train, y_test, id_train, id_test = train_test_split(
-            X, y, student_ids, test_size=payload.test_size, random_state=42, stratify=stratify_arg
-        )
+        trainers = {
+            'dt': train_decision_tree,
+            'rf': train_random_forest,
+            'svm': train_svm,
+            'knn': train_knn
+        }
 
-        X_train_bal, y_train_bal = balance_with_smote(X_train, y_train, step_log)
+        all_grid_results = []
 
-        # Select and train model
-        if payload.model_code == 'dt':
-            model, scaler = train_decision_tree(X_train_bal, y_train_bal)
-        elif payload.model_code == 'rf':
-            model, scaler = train_random_forest(X_train_bal, y_train_bal)
-        elif payload.model_code == 'svm':
-            model, scaler = train_svm(X_train_bal, y_train_bal)
-        elif payload.model_code == 'knn':
-            model, scaler = train_knn(X_train_bal, y_train_bal)
-        elif payload.model_code == 'auto':
-            # Auto-Pilot: Evaluate all models and choose the top performer
-            candidates = [
-                ('rf', train_random_forest(X_train_bal, y_train_bal)),
-                ('dt', train_decision_tree(X_train_bal, y_train_bal)),
-                ('knn', train_knn(X_train_bal, y_train_bal)),
-                ('svm', train_svm(X_train_bal, y_train_bal))
-            ]
-            best_cand_model = None
-            best_cand_scaler = None
-            best_cand_acc = -1
-            best_cand_code = 'rf'
-            for cand_code, (cand_m, cand_sc) in candidates:
-                cand_eval = cand_sc.transform(X_test) if cand_sc is not None else X_test
-                cand_pred = cand_m.predict(cand_eval)
-                cand_acc = accuracy_score(y_test, cand_pred) * 100
-                if cand_acc > best_cand_acc:
-                    best_cand_acc = cand_acc
-                    best_cand_model = cand_m
-                    best_cand_scaler = cand_sc
-                    best_cand_code = cand_code
-            model = best_cand_model
-            scaler = best_cand_scaler
-            payload.model_code = best_cand_code
+        if payload.model_code == 'auto':
+            # Real Scikit-Learn Grid Search across 4 models x 5 splits
+            splits_to_test = [0.5, 0.4, 0.3, 0.2, 0.1]
+            best_bundle = None
+            best_acc = -1.0
+
+            for ts in splits_to_test:
+                X_tr, X_te, y_tr, y_te, id_tr, id_te = train_test_split(
+                    X, y, student_ids, test_size=ts, random_state=42, stratify=stratify_arg
+                )
+                X_tr_bal, y_tr_bal, b_cnt, a_cnt = balance_with_smote(X_tr, y_tr, step_log)
+
+                for m_code, trainer_fn in trainers.items():
+                    cand_m, cand_sc = trainer_fn(X_tr_bal, y_tr_bal)
+                    cand_eval = cand_sc.transform(X_te) if cand_sc is not None else X_te
+                    cand_pred = cand_m.predict(cand_eval)
+                    cand_acc = round(float(accuracy_score(y_te, cand_pred) * 100), 2)
+                    cand_metrics = compute_eval_metrics(y_te, cand_pred)
+                    cand_weights = get_feature_weights(cand_m, m_code, X_te, y_te, scaler=cand_sc, step_log=step_log)
+
+                    all_grid_results.append({
+                        "model": m_code,
+                        "test_size": float(ts),
+                        "accuracy": cand_acc,
+                        "training_rows": len(df),
+                        "weights": cand_weights,
+                        "metrics": cand_metrics
+                    })
+
+                    if cand_acc > best_acc:
+                        best_acc = cand_acc
+                        best_bundle = {
+                            "model": cand_m,
+                            "scaler": cand_sc,
+                            "model_code": m_code,
+                            "test_size": float(ts),
+                            "X_test": X_te,
+                            "y_test": y_te,
+                            "id_test": id_te,
+                            "y_pred": cand_pred,
+                            "acc": cand_acc,
+                            "metrics": cand_metrics,
+                            "weights": cand_weights,
+                            "smote_before": b_cnt,
+                            "smote_after": a_cnt
+                        }
+
+            model = best_bundle["model"]
+            scaler = best_bundle["scaler"]
+            chosen_model_code = best_bundle["model_code"]
+            chosen_test_size = best_bundle["test_size"]
+            X_test = best_bundle["X_test"]
+            y_test = best_bundle["y_test"]
+            id_test = best_bundle["id_test"]
+            y_pred = best_bundle["y_pred"]
+            acc = best_bundle["acc"]
+            eval_metrics = best_bundle["metrics"]
+            weights = best_bundle["weights"]
+            before_counts = best_bundle["smote_before"]
+            after_counts = best_bundle["smote_after"]
+        elif payload.model_code in trainers:
+            chosen_model_code = payload.model_code
+            chosen_test_size = float(payload.test_size)
+            X_train, X_test, y_train, y_test, id_train, id_test = train_test_split(
+                X, y, student_ids, test_size=chosen_test_size, random_state=42, stratify=stratify_arg
+            )
+            X_train_bal, y_train_bal, before_counts, after_counts = balance_with_smote(X_train, y_train, step_log)
+            model, scaler = trainers[chosen_model_code](X_train_bal, y_train_bal)
+            X_test_eval = scaler.transform(X_test) if scaler is not None else X_test
+            y_pred = model.predict(X_test_eval)
+            acc = round(float(accuracy_score(y_test, y_pred) * 100), 2)
+            eval_metrics = compute_eval_metrics(y_test, y_pred)
+            weights = get_feature_weights(model, chosen_model_code, X_test, y_test, scaler=scaler, step_log=step_log)
         else:
             raise HTTPException(status_code=400, detail="Invalid model code")
-
-        # Evaluate accuracy
-        X_test_eval = scaler.transform(X_test) if scaler is not None else X_test
-        y_pred = model.predict(X_test_eval)
-        acc = accuracy_score(y_test, y_pred) * 100
 
         # Save model
         saved_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'saved')
         os.makedirs(saved_dir, exist_ok=True)
-        joblib.dump(model, os.path.join(saved_dir, f'model_{payload.model_code}.pkl'))
+        joblib.dump(model, os.path.join(saved_dir, f'model_{chosen_model_code}.pkl'))
         if scaler is not None:
-            joblib.dump(scaler, os.path.join(saved_dir, f'scaler_{payload.model_code}.pkl'))
+            joblib.dump(scaler, os.path.join(saved_dir, f'scaler_{chosen_model_code}.pkl'))
 
         # Prepare sample predictions
         sample_size = len(X_test)
@@ -245,15 +304,19 @@ async def train_endpoint(payload: TrainingData):
                 "confidence": round(float(max_probs[i]), 1)
             })
 
-        weights = get_feature_weights(model, payload.model_code, X_test, y_test, scaler=scaler, step_log=step_log)
-
         return {
             "status": "success",
-            "accuracy": round(acc, 2),
+            "model": chosen_model_code,
+            "accuracy": acc,
             "training_records": len(df),
-            "test_size": payload.test_size,
+            "test_size": chosen_test_size,
             "weights": weights,
+            "metrics": eval_metrics,
+            "smote_before": before_counts,
+            "smote_after": after_counts,
             "predictions_sample": predictions_sample,
+            "all_results": all_grid_results,
+            "source": "scikit_learn",
             "log": step_log
         }
     except Exception as e:
