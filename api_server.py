@@ -384,6 +384,16 @@ async def predict_endpoint(payload: PredictData):
         return {"status": "error", "message": str(e), "trace": traceback.format_exc()}
 
 
+@app.get("/inspect/{model_code}")
+async def inspect_model_endpoint(model_code: str, tree_index: int = 0):
+    try:
+        from inspect_model import inspect_saved_model
+        return inspect_saved_model(model_code, tree_index)
+    except Exception as e:
+        import traceback
+        return {"status": "error", "message": str(e), "trace": traceback.format_exc()}
+
+
 def parse_spm_grades(text: str) -> Dict[str, str]:
     grades_map = {}
     
