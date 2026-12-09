@@ -14,6 +14,12 @@ from PIL import Image
 import pytesseract
 import io
 import re
+import sys
+
+_MODELS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _MODELS_DIR not in sys.path:
+    sys.path.insert(0, _MODELS_DIR)
+from train_program_model import train_program_model_from_df, compute_program_suitability
 
 try:
     from imblearn.over_sampling import SMOTE
@@ -304,6 +310,18 @@ async def train_endpoint(payload: TrainingData):
                 "confidence": round(float(max_probs[i]), 1)
             })
 
+        # Refresh ML program suitability classifier when training rows carry program_code
+        if 'program_code' in df.columns:
+            try:
+                prog_df = df[df[TARGET] >= 2].copy()
+                if len(prog_df) < 50:
+                    prog_df = df[df[TARGET] >= 1].copy()
+                prog_df['program'] = prog_df['program_code']
+                prog_art = train_program_model_from_df(prog_df)
+                step_log.append(f"Program suitability ML model updated ({prog_art['sample_count']} alumni records).")
+            except Exception as pe:
+                step_log.append(f"Program suitability ML update skipped: {pe}")
+
         return {
             "status": "success",
             "model": chosen_model_code,
@@ -370,8 +388,10 @@ async def predict_endpoint(payload: PredictData):
                 
         # Sort feature contributions by importance descending
         fc = sorted(fc, key=lambda x: x['importance'], reverse=True)
-                
-        return {
+
+        prog_res = compute_program_suitability(payload.features, survival)
+
+        response_obj = {
             "status": "success",
             "prediction": pred_class,
             "label": pred_label,
@@ -379,6 +399,11 @@ async def predict_endpoint(payload: PredictData):
             "probabilities": prob_dict,
             "feature_contributions": fc
         }
+        if prog_res:
+            response_obj["recommended_program"] = prog_res["recommended_program"]
+            response_obj["program_suitability"] = prog_res["program_suitability"]
+            response_obj["program_ml_probs"] = prog_res["program_ml_probs"]
+        return response_obj
     except Exception as e:
         import traceback
         return {"status": "error", "message": str(e), "trace": traceback.format_exc()}
