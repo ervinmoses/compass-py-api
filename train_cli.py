@@ -11,10 +11,8 @@ CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
-from api_server import TrainingData, train_endpoint
-
-
 def main():
+    real_stdout = sys.stdout
     try:
         if len(sys.argv) < 2 or not os.path.exists(sys.argv[1]):
             print(json.dumps({"status": "error", "message": "Payload JSON file argument missing."}))
@@ -28,10 +26,15 @@ def main():
             return
 
         payload_dict = json.loads(raw_input)
+        sys.stdout = sys.stderr
+        from api_server import TrainingData, train_endpoint
+
         payload = TrainingData(**payload_dict)
         result = asyncio.run(train_endpoint(payload))
+        sys.stdout = real_stdout
         print(json.dumps(result))
     except Exception as e:
+        sys.stdout = real_stdout
         print(json.dumps({"status": "error", "message": str(e)}))
 
 
