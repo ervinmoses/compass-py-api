@@ -206,6 +206,7 @@ async def train_endpoint(payload: TrainingData):
             splits_to_test = [0.5, 0.4, 0.3, 0.2, 0.1]
             best_bundle = None
             best_acc = -1.0
+            best_per_model = {}
 
             for ts in splits_to_test:
                 X_tr, X_te, y_tr, y_te, id_tr, id_te = train_test_split(
@@ -229,6 +230,14 @@ async def train_endpoint(payload: TrainingData):
                         "weights": cand_weights,
                         "metrics": cand_metrics
                     })
+
+                    if m_code not in best_per_model or cand_acc > best_per_model[m_code]["acc"]:
+                        best_per_model[m_code] = {
+                            "model": cand_m,
+                            "scaler": cand_sc,
+                            "acc": cand_acc,
+                            "test_size": float(ts),
+                        }
 
                     if cand_acc > best_acc:
                         best_acc = cand_acc
@@ -262,6 +271,7 @@ async def train_endpoint(payload: TrainingData):
             before_counts = best_bundle["smote_before"]
             after_counts = best_bundle["smote_after"]
         elif payload.model_code in trainers:
+            best_per_model = {}
             chosen_model_code = payload.model_code
             chosen_test_size = float(payload.test_size)
             X_train, X_test, y_train, y_test, id_train, id_test = train_test_split(
@@ -277,9 +287,13 @@ async def train_endpoint(payload: TrainingData):
         else:
             raise HTTPException(status_code=400, detail="Invalid model code")
 
-        # Save model
+        # Save model artifacts (in Auto-Pilot, refresh best .pkl for all 4 algorithms on the current dataset)
         saved_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'saved')
         os.makedirs(saved_dir, exist_ok=True)
+        for m_code, m_bundle in best_per_model.items():
+            joblib.dump(m_bundle["model"], os.path.join(saved_dir, f'model_{m_code}.pkl'))
+            if m_bundle["scaler"] is not None:
+                joblib.dump(m_bundle["scaler"], os.path.join(saved_dir, f'scaler_{m_code}.pkl'))
         joblib.dump(model, os.path.join(saved_dir, f'model_{chosen_model_code}.pkl'))
         if scaler is not None:
             joblib.dump(scaler, os.path.join(saved_dir, f'scaler_{chosen_model_code}.pkl'))
