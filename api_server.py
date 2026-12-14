@@ -1,20 +1,34 @@
 import os
+import asyncio
 import numpy as np
 import pandas as pd
 from typing import List, Dict, Any, Optional
 from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import warnings
 import joblib
 from collections import Counter
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
-import fitz  # PyMuPDF
-from PIL import Image
-import pytesseract
 import io
 import re
 import sys
+
+try:
+    import fitz  # PyMuPDF
+except ImportError:
+    fitz = None
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+try:
+    import pytesseract
+except ImportError:
+    pytesseract = None
 
 _MODELS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _MODELS_DIR not in sys.path:
@@ -29,7 +43,35 @@ except ImportError:
 
 warnings.filterwarnings("ignore")
 
-app = FastAPI()
+# Avoid thread oversubscription on 1-2 vCPU cloud containers (e.g. Render free tier)
+SAFE_N_JOBS = 1 if (os.cpu_count() or 1) <= 2 else -1
+
+app = FastAPI(title="COMPASS+ Scikit-Learn ML Engine")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/")
+@app.get("/health")
+async def health_check():
+    saved_dir = os.path.join(_MODELS_DIR, "saved")
+    trained_models = []
+    if os.path.isdir(saved_dir):
+        trained_models = sorted(
+            f.replace("model_", "").replace(".pkl", "")
+            for f in os.listdir(saved_dir)
+            if f.startswith("model_") and f.endswith(".pkl")
+        )
+    return {
+        "status": "ok",
+        "engine": "scikit_learn",
+        "smote_available": SMOTE_AVAILABLE,
+        "trained_models": trained_models,
+    }
 
 FEATURES = ['BM', 'BI', 'Math', 'Sejarah', 'Avg_STEM', 'Avg_Art_Biz', 'Elective_Count', 'Avg_Elective']
 TARGET = 'Status_Code'
@@ -94,25 +136,25 @@ def train_decision_tree(X_train, y_train):
     model.fit(X_train, y_train)
     return model, None
 
-def train_random_forest(X_train, y_train):
+def train_random_forest(X_train, y_train, n_estimators=150):
     from sklearn.ensemble import RandomForestClassifier
     model = RandomForestClassifier(
-        n_estimators=200, max_depth=10, min_samples_split=8,
+        n_estimators=n_estimators, max_depth=10, min_samples_split=8,
         min_samples_leaf=3, max_features='sqrt', bootstrap=True,
-        oob_score=True, class_weight='balanced_subsample',
-        n_jobs=-1, random_state=42
+        oob_score=False, class_weight='balanced_subsample',
+        n_jobs=SAFE_N_JOBS, random_state=42
     )
     model.fit(X_train, y_train)
     return model, None
 
-def train_svm(X_train, y_train):
+def train_svm(X_train, y_train, enable_proba=True):
     from sklearn.svm import SVC
     from sklearn.preprocessing import StandardScaler
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X_train)
     model = SVC(
         kernel='rbf', C=5.0, gamma='scale',
-        probability=True, class_weight='balanced', random_state=42
+        probability=enable_proba, class_weight='balanced', random_state=42
     )
     model.fit(X_scaled, y_train)
     return model, scaler
@@ -133,7 +175,7 @@ def train_knn(X_train, y_train):
     model.fit(X_scaled, y_train)
     return model, scaler
 
-def get_feature_weights(model, model_code, X_test, y_test, scaler=None, step_log=None):
+def get_feature_weights(model, model_code, X_test, y_test, scaler=None, step_log=None, n_repeats=5):
     if step_log is None: step_log = []
     weights = []
     
@@ -144,7 +186,7 @@ def get_feature_weights(model, model_code, X_test, y_test, scaler=None, step_log
         try:
             from sklearn.inspection import permutation_importance
             X_eval = scaler.transform(X_test) if scaler is not None else X_test
-            result = permutation_importance(model, X_eval, y_test, n_repeats=5, random_state=42, n_jobs=-1)
+            result = permutation_importance(model, X_eval, y_test, n_repeats=n_repeats, random_state=42, n_jobs=SAFE_N_JOBS)
             importances = result.importances_mean
             importances = np.clip(importances, 0, None)
             total = np.sum(importances)
@@ -169,19 +211,29 @@ def compute_eval_metrics(y_true, y_pred):
         "confusion_matrix": cm
     }
 
-@app.post("/train")
-async def train_endpoint(payload: TrainingData):
+def _run_training_sync(payload: TrainingData):
     step_log = []
     try:
         # Load and clean data
         df = pd.DataFrame(payload.data)
-        
+        if df.empty or len(df) < 10:
+            return {
+                "status": "error",
+                "message": "Not enough valid training records (minimum 10 required)."
+            }
+
         # Ensure numeric types
         for col in FEATURES + [TARGET]:
             df[col] = pd.to_numeric(df[col], errors='coerce')
         df.dropna(subset=FEATURES + [TARGET], inplace=True)
         df[TARGET] = df[TARGET].astype(int)
         df = df[df[TARGET] >= 0].copy()
+
+        if len(df) < 10:
+            return {
+                "status": "error",
+                "message": "Not enough clean numeric records after filtering (minimum 10 required)."
+            }
         
         X = df[FEATURES]
         y = df[TARGET]
@@ -202,7 +254,10 @@ async def train_endpoint(payload: TrainingData):
         all_grid_results = []
 
         if payload.model_code == 'auto':
-            # Real Scikit-Learn Grid Search across 4 models x 5 splits
+            # Fast Scikit-Learn Grid Search across 4 models x 5 splits:
+            # - Evaluates SVM with probability=False during grid scan (5x faster, identical decision boundary),
+            #   then refits the winning SVM split once with probability=True for calibrated predict_proba.
+            # - Computes permutation_importance only for the best split per non-tree model instead of all 10 runs.
             splits_to_test = [0.5, 0.4, 0.3, 0.2, 0.1]
             best_bundle = None
             best_acc = -1.0
@@ -215,21 +270,32 @@ async def train_endpoint(payload: TrainingData):
                 X_tr_bal, y_tr_bal, b_cnt, a_cnt = balance_with_smote(X_tr, y_tr, step_log)
 
                 for m_code, trainer_fn in trainers.items():
-                    cand_m, cand_sc = trainer_fn(X_tr_bal, y_tr_bal)
+                    if m_code == 'svm':
+                        cand_m, cand_sc = train_svm(X_tr_bal, y_tr_bal, enable_proba=False)
+                    elif m_code == 'rf':
+                        cand_m, cand_sc = train_random_forest(X_tr_bal, y_tr_bal, n_estimators=120)
+                    else:
+                        cand_m, cand_sc = trainer_fn(X_tr_bal, y_tr_bal)
+
                     cand_eval = cand_sc.transform(X_te) if cand_sc is not None else X_te
                     cand_pred = cand_m.predict(cand_eval)
                     cand_acc = round(float(accuracy_score(y_te, cand_pred) * 100), 2)
                     cand_metrics = compute_eval_metrics(y_te, cand_pred)
-                    cand_weights = get_feature_weights(cand_m, m_code, X_te, y_te, scaler=cand_sc, step_log=step_log)
+                    cand_weights = (
+                        get_feature_weights(cand_m, m_code, X_te, y_te, scaler=cand_sc, step_log=step_log)
+                        if hasattr(cand_m, 'feature_importances_')
+                        else []
+                    )
 
-                    all_grid_results.append({
+                    grid_entry = {
                         "model": m_code,
                         "test_size": float(ts),
                         "accuracy": cand_acc,
                         "training_rows": len(df),
                         "weights": cand_weights,
                         "metrics": cand_metrics
-                    })
+                    }
+                    all_grid_results.append(grid_entry)
 
                     if m_code not in best_per_model or cand_acc > best_per_model[m_code]["acc"]:
                         best_per_model[m_code] = {
@@ -237,6 +303,11 @@ async def train_endpoint(payload: TrainingData):
                             "scaler": cand_sc,
                             "acc": cand_acc,
                             "test_size": float(ts),
+                            "X_tr_bal": X_tr_bal,
+                            "y_tr_bal": y_tr_bal,
+                            "X_te": X_te,
+                            "y_te": y_te,
+                            "grid_entry": grid_entry,
                         }
 
                     if cand_acc > best_acc:
@@ -246,6 +317,8 @@ async def train_endpoint(payload: TrainingData):
                             "scaler": cand_sc,
                             "model_code": m_code,
                             "test_size": float(ts),
+                            "X_tr_bal": X_tr_bal,
+                            "y_tr_bal": y_tr_bal,
                             "X_test": X_te,
                             "y_test": y_te,
                             "id_test": id_te,
@@ -256,6 +329,31 @@ async def train_endpoint(payload: TrainingData):
                             "smote_before": b_cnt,
                             "smote_after": a_cnt
                         }
+
+            # Refit winning SVM with probability=True once so saved model_svm.pkl supports predict_proba
+            if 'svm' in best_per_model:
+                svm_b = best_per_model['svm']
+                svm_prob_m, svm_prob_sc = train_svm(svm_b["X_tr_bal"], svm_b["y_tr_bal"], enable_proba=True)
+                svm_b["model"] = svm_prob_m
+                svm_b["scaler"] = svm_prob_sc
+                if best_bundle["model_code"] == 'svm':
+                    best_bundle["model"] = svm_prob_m
+                    best_bundle["scaler"] = svm_prob_sc
+
+            # Compute permutation_importance once for the best SVM & KNN splits (and backfill sibling entries)
+            for m_code in ('svm', 'knn'):
+                if m_code in best_per_model:
+                    mb = best_per_model[m_code]
+                    w = get_feature_weights(
+                        mb["model"], m_code, mb["X_te"], mb["y_te"],
+                        scaler=mb["scaler"], step_log=step_log, n_repeats=3
+                    )
+                    mb["grid_entry"]["weights"] = w
+                    for ge in all_grid_results:
+                        if ge["model"] == m_code and not ge["weights"]:
+                            ge["weights"] = w
+                    if best_bundle["model_code"] == m_code:
+                        best_bundle["weights"] = w
 
             model = best_bundle["model"]
             scaler = best_bundle["scaler"]
@@ -360,13 +458,21 @@ async def train_endpoint(payload: TrainingData):
         }
 
 
+@app.post("/train")
+async def train_endpoint(payload: TrainingData):
+    return await asyncio.to_thread(_run_training_sync, payload)
+
+
 class PredictData(BaseModel):
     model_code: str
     features: List[float]
 
-@app.post("/predict")
-async def predict_endpoint(payload: PredictData):
+
+def _run_predict_sync(payload: PredictData):
     try:
+        if len(payload.features) != len(FEATURES):
+            return {"status": "error", "message": f"Expected {len(FEATURES)} features, got {len(payload.features)}."}
+
         model_path = os.path.join(os.path.dirname(__file__), 'saved', f'model_{payload.model_code}.pkl')
         scaler_path = os.path.join(os.path.dirname(__file__), 'saved', f'scaler_{payload.model_code}.pkl')
         
@@ -423,11 +529,18 @@ async def predict_endpoint(payload: PredictData):
         return {"status": "error", "message": str(e), "trace": traceback.format_exc()}
 
 
+@app.post("/predict")
+async def predict_endpoint(payload: PredictData):
+    return await asyncio.to_thread(_run_predict_sync, payload)
+
+
 @app.get("/inspect/{model_code}")
 async def inspect_model_endpoint(model_code: str, tree_index: int = 0):
-    try:
+    def _inspect():
         from inspect_model import inspect_saved_model
         return inspect_saved_model(model_code, tree_index)
+    try:
+        return await asyncio.to_thread(_inspect)
     except Exception as e:
         import traceback
         return {"status": "error", "message": str(e), "trace": traceback.format_exc()}
@@ -587,6 +700,8 @@ async def ocr_endpoint(file: UploadFile = File(...)):
 
         # Check if PDF
         if filename.endswith(".pdf"):
+            if fitz is None:
+                return {"status": "error", "message": "PyMuPDF (fitz) is not installed on the server."}
             try:
                 # Try extracting digital text
                 pdf_document = fitz.open(stream=content, filetype="pdf")
@@ -603,6 +718,8 @@ async def ocr_endpoint(file: UploadFile = File(...)):
         if not text.strip():
             try:
                 if filename.endswith(('.png', '.jpg', '.jpeg')):
+                    if Image is None or pytesseract is None:
+                        return {"status": "error", "message": "Pillow / pytesseract is not installed on the server."}
                     img = Image.open(io.BytesIO(content))
                     text = pytesseract.image_to_string(img)
             except Exception as img_e:
@@ -630,3 +747,9 @@ async def ocr_endpoint(file: UploadFile = File(...)):
     except Exception as e:
         import traceback
         return {"status": "error", "message": str(e), "trace": traceback.format_exc()}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
